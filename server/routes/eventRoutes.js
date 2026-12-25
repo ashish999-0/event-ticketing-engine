@@ -1,22 +1,27 @@
-// Express import karte hain taaki modular router bana sakein.
 const express = require("express");
-// Naya router instance create karte hain.
 const router = express.Router();
-// Event controllers import karte hain.
+
+// Event controller functions import karte hain.
 const {
   createEvent,
-  getAllEvents,
+  getEvents,
+  getEventById,
   getEventSeats,
 } = require("../controllers/eventController");
-// Auth aur role-based access control (RBAC) middlewares import karte hain.
+
+// JWT authentication aur RBAC authorization middlewares.
 const { protect, authorize } = require("../middleware/authMiddleware");
 
-// Saare events ki public list fetch karne ka endpoint.
-router.get("/", getAllEvents);
-// Kisi ek event ki saari seats dekhne ka public endpoint.
-router.get("/:id/seats", getEventSeats);
-// Naya event banane ka endpoint — sirf logged-in Organizer ya Admin ke liye (separate role arguments).
+// GET /api/events — Saare events list karta hai (public).
+router.get("/", getEvents);
+
+// GET /api/events/:eventId — Single event details return karta hai (public).
+router.get("/:eventId", getEventById);
+
+// GET /api/events/:eventId/seats — Event ke seats aur unka live status return karta hai.
+router.get("/:eventId/seats", getEventSeats);
+
+// POST /api/events — Sirf Organizer ya Admin naya event + seats create kar sakta hai.
 router.post("/", protect, authorize("Organizer", "Admin"), createEvent);
 
-// Router export karte hain taaki server.js mein mount ho sake.
 module.exports = router;

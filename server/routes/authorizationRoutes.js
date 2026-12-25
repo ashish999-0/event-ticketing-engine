@@ -1,11 +1,14 @@
+// Express router instance banate hain authentication endpoints ke liye.
 const express = require("express");
-
 const router = express.Router();
 
-const {registerUser,loginUser} = require("../controllers/authorizationController");
+// Auth controller functions import karte hain.
+const { register, login } = require("../controllers/authorizationController");
 
-router.post("/register",registerUser);
+// POST /api/auth/register — Naya user/organizer account banata hai.
+router.post("/register", register);
 
-router.post("/login",loginUser);
+// POST /api/auth/login — Credentials verify karke JWT token return karta hai.
+router.post("/login", login);
 
 module.exports = router;

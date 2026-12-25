@@ -1,55 +1,40 @@
-// Mongoose import karte hain taaki schema aur model define kar sakein.
+// 'mongoose' schema aur model banane ke liye.
 const mongoose = require("mongoose");
 
-// User collection ka schema define karte hain.
 const userSchema = new mongoose.Schema(
   {
-    // User ka full name.
+    // User ka display name.
     name: {
-      // String type.
       type: String,
-      // Mandatory field.
-      required: true,
-      // Leading/trailing spaces remove karta hai.
+      required: [true, "Name required hai"],
       trim: true,
     },
-    // User ka email address (login aur uniqueness ke liye).
+    // Login aur uniqueness ke liye email (lowercase + unique index).
     email: {
-      // String type.
       type: String,
-      // Duplicate email prevent karne ke liye unique index.
+      required: [true, "Email required hai"],
       unique: true,
-      // Save karne se pehle email ko lowercase mein convert karta hai.
       lowercase: true,
-      // Mandatory field.
-      required: true,
-      // Extra spaces trim karta hai.
       trim: true,
     },
-    // Bcrypt se hash kiya hua password (plain password kabhi store nahi karte).
-    passwordHash: {
-      // String type.
+    // Hashed password; select: false se by-default queries mein leak nahi hota.
+    password: {
       type: String,
-      // Mandatory field.
-      required: true,
-      // Extra spaces remove karta hai.
-      trim: true,
+      required: [true, "Password required hai"],
+      minlength: [6, "Password kam se kam 6 characters ka hona chahiye"],
+      select: false,
     },
-    // Role-based access control (RBAC) ke liye user ka role.
+    // RBAC role — authMiddleware ke authorize() ke saath match karta hai.
     role: {
-      // String type.
       type: String,
-      // Sirf ye teen roles allowed hain (Title Case).
-      enum: ["Admin", "User", "Organizer"],
-      // Default role naye user ke liye "User".
+      enum: ["User", "Organizer", "Admin"],
       default: "User",
     },
   },
   {
-    // createdAt aur updatedAt timestamps automatically add karta hai.
+    // createdAt aur updatedAt automatically add karta hai.
     timestamps: true,
   }
 );
 
-// User model compile aur export karte hain.
 module.exports = mongoose.model("User", userSchema);

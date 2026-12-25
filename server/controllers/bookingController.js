@@ -1,201 +1,146 @@
-// Mongoose import karte hain taaki MongoDB ObjectId ka format validate kar sakein.
 const mongoose = require("mongoose");
-// Node.js ka built-in crypto module — unique ticket/QR token generate karne ke liye.
-const crypto = require("crypto");
-// Booking aur Seat models import karte hain taaki DB queries chala sakein.
 const Booking = require("../models/Booking");
 const Seat = require("../models/Seat");
+// Socket.io room emitter import karte hain.
+const { emitSeatUpdated } = require("../utils/socketEmitter");
 
-// Locked seats ko final 'Booked' state mein badal kar booking confirm karne ka controller.
+// POST /api/bookings/confirm — Locked seats ko atomically Booked mein convert karta hai.
 const confirmBooking = async (req, res) => {
   try {
-    // Request body se eventId aur un seats ki IDs nikalte hain jo user ne lock ki thi.
     const { eventId, seatIds } = req.body;
 
-    // Check karte hain ki eventId ho aur seatIds ek non-empty array ho.
-    if (!eventId || !Array.isArray(seatIds) || seatIds.length === 0) {
+    if (!mongoose.Types.ObjectId.isValid(eventId) || !Array.isArray(seatIds) || seatIds.length === 0) {
       return res.status(400).json({
-        message: "eventId aur seatIds (array) zaroori hain",
+        success: false,
+        message: "Valid eventId aur non-empty seatIds array required hai",
       });
     }
 
-    // Agar eventId valid ObjectId nahi hai toh CastError (500) ke bajaye 400 bhejte hain.
-    if (!mongoose.Types.ObjectId.isValid(eventId)) {
-      return res.status(400).json({ message: "Invalid eventId" });
-    }
-
-    // Duplicate seatIds hata kar unique string IDs ki array banate hain.
-    const uniqueSeatIds = [...new Set(seatIds.map((id) => String(id)))];
-    // Check karte hain ki array ke andar koi bhi seatId invalid format ka toh nahi hai.
-    const hasInvalidSeatId = uniqueSeatIds.some(
-      (id) => !mongoose.Types.ObjectId.isValid(id)
-    );
-    // Invalid seatId milne par 400 Bad Request return karte hain.
-    if (hasInvalidSeatId) {
-      return res.status(400).json({ message: "Invalid seatId in seatIds" });
-    }
-
-    // Current time lete hain taaki lock expire hua ya nahi wo check kar sakein.
+    const uniqueSeatIds = [...new Set(seatIds.map(String))];
     const now = new Date();
 
-    // Verify karte hain ki saari seats isi event ki hon, Locked hon, isi user ki hon, aur lock expire na hua ho.
+    // Verify all requested seats are currently Locked by this user (and not expired).
     const seats = await Seat.find({
       _id: { $in: uniqueSeatIds },
       eventId,
-      status: "Locked",
-      lockedBy: req.user._id,
-      lockedUntil: { $gt: now },
     });
 
-    // Agar jitni unique seats maangi gayi thi utni valid locked seats nahi mili toh 409 Conflict.
     if (seats.length !== uniqueSeatIds.length) {
-      return res.status(409).json({
-        message:
-          "Kuch seats ka lock expire ho gaya hai, duplicate hain, ya tumhare naam se lock nahi hain",
+      return res.status(404).json({
+        success: false,
+        message: "Kuch seats is event mein nahi mili",
       });
     }
 
-    // Saari seats ki price jod kar totalAmount calculate karte hain.
-    const totalAmount = seats.reduce((sum, seat) => sum + seat.price, 0);
+    const invalidSeat = seats.find(
+      (s) =>
+        s.status !== "Locked" ||
+        String(s.lockedBy) !== String(req.user.id) ||
+        !s.lockedUntil ||
+        new Date(s.lockedUntil) <= now
+    );
 
-    // Dubara expiry check ke saath seats ko Booked mark karte hain aur lock fields clear karte hain.
-    const seatUpdateResult = await Seat.updateMany(
+    if (invalidSeat) {
+      return res.status(409).json({
+        success: false,
+        message: `Seat ${invalidSeat.seatNumber} aapke naam par active lock mein nahi hai`,
+      });
+    }
+
+    // Atomic conditional update taaki double booking na ho.
+    const updateResult = await Seat.updateMany(
       {
         _id: { $in: uniqueSeatIds },
         eventId,
         status: "Locked",
-        lockedBy: req.user._id,
-        lockedUntil: { $gt: new Date() },
+        lockedBy: req.user.id,
+        lockedUntil: { $gt: now },
       },
       {
         $set: {
           status: "Booked",
-          bookedBy: req.user._id,
+          bookedBy: req.user.id,
           lockedBy: null,
           lockedUntil: null,
         },
       }
     );
 
-    // Agar find aur updateMany ke beech kisi seat ka lock expire ho gaya toh 409 return karte hain.
-    if (seatUpdateResult.modifiedCount !== uniqueSeatIds.length) {
+    if (updateResult.modifiedCount !== uniqueSeatIds.length) {
       return res.status(409).json({
-        message: "Seat lock expire ho gaya ya state change ho gayi, dobara try karo",
+        success: false,
+        message: "Booking conflict aaya; seats dobara lock karke try karo",
       });
     }
 
-    // 16 random bytes ko hex mein badal kar unique QR/ticket token banate hain.
-    const qrToken = crypto.randomBytes(16).toString("hex");
+    const totalAmount = seats.reduce((sum, s) => sum + Number(s.price || 0), 0);
 
-    // Naya Confirmed Booking document MongoDB mein save karte hain.
     const booking = await Booking.create({
-      userId: req.user._id,
+      userId: req.user.id,
       eventId,
       seatIds: uniqueSeatIds,
       totalAmount,
       status: "Confirmed",
-      qrToken,
     });
 
-    // 201 Created response ke saath booking details bhej dete hain.
+    // Seats Booked hone ke baad event room ke sab users ko live update bhejte hain.
+    emitSeatUpdated(req, eventId, {
+      action: "BOOKED",
+      eventId,
+      seatIds: uniqueSeatIds,
+      status: "Booked",
+      bookingId: booking._id,
+    });
+
     return res.status(201).json({
-      message: "Booking confirm ho gayi",
+      success: true,
+      message: "Booking confirmed",
       booking,
     });
-  } catch (error) {
-    // Koi unexpected error aaye toh console mein log karo aur 500 bhejo.
-    console.error("Confirm booking error:", error);
+  } catch (err) {
     return res.status(500).json({
+      success: false,
       message: "Booking confirm karne mein error aaya",
-      error: error.message,
+      error: err.message,
     });
   }
 };
 
-// Logged-in user ki saari bookings fetch karne ka controller.
-const getMyBookings = async (req, res) => {
-  try {
-    // Sirf req.user._id ki bookings laate hain, event/seat details populate karte hain, aur latest pehle rakhte hain.
-    const bookings = await Booking.find({ userId: req.user._id })
-      .populate("eventId", "title venue date")
-      .populate("seatIds", "seatNumber price")
-      .sort({ createdAt: -1 });
-
-    // 200 OK ke saath count aur bookings array bhejte hain.
-    return res.status(200).json({
-      count: bookings.length,
-      bookings,
-    });
-  } catch (error) {
-    // Fetch mein error aaye toh 500 return karte hain.
-    return res.status(500).json({
-      message: "Bookings fetch karne mein error aaya",
-      error: error.message,
-    });
-  }
-};
-
-// Confirmed booking cancel karke uski seats ko wapas Available karne ka controller.
+// PATCH /api/bookings/:bookingId/cancel — Booking cancel karke seats ko Available karta hai.
 const cancelBooking = async (req, res) => {
   try {
-    // URL params se bookingId nikalte hain.
     const { bookingId } = req.params;
-
-    // BookingId missing ya invalid ObjectId ho toh 400 Bad Request.
-    if (!bookingId || !mongoose.Types.ObjectId.isValid(bookingId)) {
-      return res.status(400).json({ message: "Valid Booking Id missing!" });
+    if (!mongoose.Types.ObjectId.isValid(bookingId)) {
+      return res.status(400).json({ success: false, message: "Invalid bookingId" });
     }
 
-    // DB mein booking dhundhte hain.
-    const existingBooking = await Booking.findById(bookingId);
-    // Booking na mile toh 404 Not Found.
-    if (!existingBooking) {
-      return res.status(404).json({ message: "Not Found!" });
-    }
-
-    // Ownership check — kisi aur user ki booking cancel na ho paaye (403 Forbidden).
-    if (existingBooking.userId.toString() !== req.user._id.toString()) {
-      return res.status(403).json({ message: "Forbidden" });
-    }
-
-    // Agar booking pehle se Cancelled hai toh dobara cancel mat karo (400 Bad Request).
-    if (existingBooking.status === "Cancelled") {
-      return res.status(400).json({
-        message: "Bad Request : Booking already Cancelled",
-      });
-    }
-
-    // Atomically Confirmed booking ko Cancelled update karte hain aur updated doc lete hain.
-    const booking = await Booking.findOneAndUpdate(
-      {
-        _id: bookingId,
-        status: "Confirmed",
-        userId: req.user._id,
-      },
-      {
-        $set: {
-          status: "Cancelled",
-        },
-      },
-      {
-        new: true,
-      }
-    );
-
-    // Race condition ki wajah se update na ho paaye toh 409 Conflict.
+    const booking = await Booking.findById(bookingId);
     if (!booking) {
-      return res.status(409).json({
-        message: "Booking could not be cancelled!",
+      return res.status(404).json({ success: false, message: "Booking nahi mili" });
+    }
+
+    const isOwner = String(booking.userId) === String(req.user.id);
+    const isStaff = ["Admin", "Organizer"].includes(req.user.role);
+    if (!isOwner && !isStaff) {
+      return res.status(403).json({
+        success: false,
+        message: "Is booking ko cancel karne ki permission nahi hai",
       });
     }
 
-    // Is booking ki Booked seats ko wapas Available karte hain aur owner/lock fields saaf karte hain.
+    if (booking.status === "Cancelled") {
+      return res.status(400).json({
+        success: false,
+        message: "Booking pehle se cancelled hai",
+      });
+    }
+
+    booking.status = "Cancelled";
+    await booking.save();
+
+    // Associated seats ko wapas Available karte hain.
     await Seat.updateMany(
-      {
-        _id: { $in: booking.seatIds },
-        status: "Booked",
-        bookedBy: req.user._id,
-      },
+      { _id: { $in: booking.seatIds }, eventId: booking.eventId },
       {
         $set: {
           status: "Available",
@@ -206,20 +151,48 @@ const cancelBooking = async (req, res) => {
       }
     );
 
-    // Cancellation successful hone par 200 OK return karte hain.
+    // Booking cancel aur seats release hone ke baad event room ko live update bhejte hain.
+    emitSeatUpdated(req, booking.eventId, {
+      action: "CANCELLED",
+      eventId: booking.eventId,
+      seatIds: booking.seatIds,
+      status: "Available",
+      bookingId: booking._id,
+    });
+
     return res.status(200).json({
-      message: "Booking Cancelled successfully",
+      success: true,
+      message: "Booking cancelled aur seats available ho gayi",
       booking,
     });
   } catch (err) {
-    // Unexpected crash/error aaye toh log aur 500 response.
-    console.error("Cancel booking error:", err);
     return res.status(500).json({
-      message: "Error in Cancelling Booking!",
+      success: false,
+      message: "Booking cancel karne mein error aaya",
       error: err.message,
     });
   }
 };
 
-// Teeno controllers export karte hain taaki bookingRoutes.js inhe use kar sake.
-module.exports = { confirmBooking, getMyBookings, cancelBooking };
+// GET /api/bookings/my — Current user ki bookings return karta hai.
+const getMyBookings = async (req, res) => {
+  try {
+    const bookings = await Booking.find({ userId: req.user.id })
+      .populate("eventId", "title date venue")
+      .sort({ createdAt: -1 });
+
+    return res.status(200).json({
+      success: true,
+      count: bookings.length,
+      bookings,
+    });
+  } catch (err) {
+    return res.status(500).json({
+      success: false,
+      message: "Bookings fetch karne mein error aaya",
+      error: err.message,
+    });
+  }
+};
+
+module.exports = { confirmBooking, cancelBooking, getMyBookings };
